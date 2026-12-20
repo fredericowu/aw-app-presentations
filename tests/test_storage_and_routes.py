@@ -754,8 +754,8 @@ def test_html_etag_304_and_cache_headers(client):
     r = client.get(f"/presentations/{pid}/html")
     assert r.status_code == 200
     etag = r.headers["etag"]
-    assert "max-age" in r.headers["cache-control"]
-    assert "stale-while-revalidate" in r.headers["cache-control"]
+    # Bare URL (full viewer, MCP links): always revalidate, never serve stale.
+    assert r.headers["cache-control"] == "private, no-cache"
 
     r2 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": etag})
     assert r2.status_code == 304
@@ -849,3 +849,42 @@ def test_ws_events_create_update_delete_carry_checksum(store):
     assert sent[0]["presentation"]["checksum"] == hashlib.md5(b"<p>a</p>").hexdigest()
     assert sent[1]["presentation"]["checksum"] == hashlib.md5(b"<p>b</p>").hexdigest()
     assert sent[2]["id"] == p.id
+
+
+def test_bare_url_never_serves_stale_after_edit(client):
+    """Review fix: no max-age/SWR on the bare URL, so the browser asks again."""
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    cc = client.get(f"/presentations/{pid}/html").headers["cache-control"]
+    assert "max-age" not in cc and "stale-while-revalidate" not in cc and "no-cache" in cc
+    # A stale ?v= is also revalidated rather than cached.
+    cc = client.get(f"/presentations/{pid}/html?v=deadbeef").headers["cache-control"]
+    assert "max-age" not in cc and "no-cache" in cc
+
+
+def test_share_token_responses_are_not_browser_cacheable(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    share = client.post(f"/presentations/{pid}/share", json={}).json()
+    token = share["token"]
+    checksum = client.get("/presentations").json()[0]["checksum"]
+    for params in ({"token": token}, {"token": token, "v": checksum}):
+        r = client.get(f"/presentations/{pid}/html", params=params)
+        assert r.status_code == 200
+        assert r.headers["cache-control"] == "private, no-store"
+    # Revoked token is refused immediately (nothing browser-side can mask it).
+    client.delete(f"/presentations/{pid}/share/{token}")
+    assert client.get(f"/presentations/{pid}/html", params={"token": token}).status_code == 403
+
+
+def test_conditional_get_weak_wildcard_and_token_validation_order(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    etag = client.get(f"/presentations/{pid}/html").headers["etag"]
+    assert client.get(f"/presentations/{pid}/html", headers={"If-None-Match": "*"}).status_code == 304
+    assert client.get(f"/presentations/{pid}/html", headers={"If-None-Match": f"W/{etag}"}).status_code == 304
+    assert client.get(f"/presentations/{pid}/html",
+                      headers={"If-None-Match": f'"nope", {etag}'}).status_code == 304
+    # Token is validated BEFORE the 304 short-circuit: a bad token never 304s.
+    r = client.get(f"/presentations/{pid}/html", params={"token": "bogus"}, headers={"If-None-Match": etag})
+    assert r.status_code == 403
+    token = client.post(f"/presentations/{pid}/share", json={}).json()["token"]
+    r = client.get(f"/presentations/{pid}/html", params={"token": token}, headers={"If-None-Match": etag})
+    assert r.status_code == 304 and r.headers["cache-control"] == "private, no-store"

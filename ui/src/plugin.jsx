@@ -89,9 +89,14 @@ export function register(host) {
     host.app.absoluteApiUrl(`/presentations/${id}/html`) + (version ? `?v=${encodeURIComponent(version)}` : '');
   const presentationCache = createPresentationCache({
     storage: (() => { try { return window.localStorage; } catch { return null; } })(),
+    // Per workspace API origin, so another tenant's titles never flash here.
+    scope: host.app.absoluteApiUrl('/'),
     fetchFn: (url, opts) => fetch(url, opts),
     htmlUrl: htmlUrlFor,
   });
+  // A confirmed auth failure (logout / expired session) means the identity may
+  // change: never keep the previous one's list around.
+  try { window.addEventListener('aw-auth-failed', () => presentationCache.clear()); } catch {}
   // Ingest a full list (REST list, or WS init/reconnect re-sync) and warm the
   // newest few presentations' HTML in idle time.
   function ingestList(items) {

@@ -152,15 +152,19 @@ def build_app(store: PresentationStore, export_dir: str) -> FastAPI:
         # the UI's localStorage map, the list payload, the ``?v=`` on
         # thumbnail URLs and this validator all speak the same value.
         etag = f'"{p.checksum}"'
-        headers = {
-            "ETag": etag,
-            # private: the response is auth-gated (or token-gated) per user.
-            # When the caller pinned the URL to the current checksum
-            # (``?v=<checksum>``) the bytes can never change under that URL,
-            # so it is cached hard; any other caller revalidates cheaply.
-            "Cache-Control": ("private, max-age=86400, immutable" if v == p.checksum
-                              else "private, max-age=300, stale-while-revalidate=3600"),
-        }
+        if token is not None:
+            # Share-token responses are never stored: a browser-cached copy
+            # would keep serving after the token is revoked or expires.
+            cache_control = "private, no-store"
+        elif v == p.checksum:
+            # URL pinned to the current checksum: the bytes can never change
+            # under it, so it is cached hard (the gallery thumbnails).
+            cache_control = "private, max-age=86400, immutable"
+        else:
+            # Bare URL (full viewer, MCP links, stale ?v=): always revalidate.
+            # The ETag makes that a cheap 304, and an edit shows immediately.
+            cache_control = "private, no-cache"
+        headers = {"ETag": etag, "Cache-Control": cache_control}
         inm = request.headers.get("if-none-match", "")
         if inm.strip() == "*" or etag in {t.strip().removeprefix("W/") for t in inm.split(",")}:
             return Response(status_code=304, headers=headers)
