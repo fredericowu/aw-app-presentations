@@ -21,3 +21,14 @@ Install the app and open Presentations from the workspace navigation. Create or 
 ## What It Delivers
 
 The app gives AW Workspace a presentation surface for richer communication. It makes visual reports and live documents easy to keep, view, and share.
+
+## Gallery thumbnail caching
+
+Gallery cards render the real presentation in a scaled iframe. To keep a gallery open from costing one uncached `/html` request per card:
+
+- Thumbnails mount lazily (IntersectionObserver) and request `/html?v=<checksum>`; a URL pinned to the current checksum is `private, max-age=86400, immutable`.
+- The bare `/html` URL (full viewer, MCP links) is `private, no-cache`: always revalidated with the ETag (the checksum), so an edit shows immediately and an unchanged presentation costs a 304.
+- Share-token responses are `private, no-store`: revoked or expired tokens are enforced on every request.
+- The list/checksum map lives in `localStorage`, namespaced per workspace API origin and cleared on `aw-auth-failed`. The WS `presentation_update` event carries the new checksum, which re-points the thumbnail at a new `?v=` URL (edit refresh).
+
+**Static thumbnails (server-rendered PNG) were considered and not adopted.** They need a headless Chromium render per edit (the ~150 MB lazy install already gated behind export), a storage/invalidation path, and lose interactive/animated content fidelity. The checksum-pinned iframe gets repeat opens to ~zero network cost without that machinery. Revisit if cold opens with hundreds of presentations remain too slow.

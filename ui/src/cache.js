@@ -10,6 +10,9 @@
 // HTML for ids whose checksum differs or is missing" is ``cached !== checksum``.
 
 export const CACHE_KEY = 'aw-presentations-cache-v2';
+// The map is per workspace API origin: `scope` namespaces the storage key so a
+// different workspace/tenant never paints another one's titles and tags.
+export const cacheKeyFor = (scope) => (scope ? `${CACHE_KEY}:${scope}` : CACHE_KEY);
 export const PREFETCH_COUNT = 12;
 export const PREFETCH_CONCURRENCY = 2;
 
@@ -27,16 +30,18 @@ function defaultIdle(fn) {
 
 export function createPresentationCache({
   storage,
+  scope = '',
   fetchFn,
   htmlUrl,
   idle = defaultIdle,
   prefetchCount = PREFETCH_COUNT,
   concurrency = PREFETCH_CONCURRENCY,
 } = {}) {
+  const key = cacheKeyFor(scope);
   const stats = { prefetched: 0, revalidated: 0, notModified: 0 };
   let entries = {};
   try {
-    const raw = storage && storage.getItem(CACHE_KEY);
+    const raw = storage && storage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) entries = parsed;
   } catch { /* corrupt or unavailable storage: start empty */ }
@@ -47,7 +52,7 @@ export function createPresentationCache({
   let running = 0;
 
   function persist() {
-    try { storage && storage.setItem(CACHE_KEY, JSON.stringify(entries)); } catch { /* quota: non-fatal */ }
+    try { storage && storage.setItem(key, JSON.stringify(entries)); } catch { /* quota: non-fatal */ }
   }
   function emit() { listeners.forEach((fn) => { try { fn(); } catch { /* listener bug must not break the cache */ } }); }
   function meta(p, prev) {
@@ -179,8 +184,17 @@ export function createPresentationCache({
     }
   }
 
+  // Identity change (logout / 401): drop everything, in memory and on disk.
+  function clear() {
+    entries = {};
+    queue.length = 0;
+    queued.clear();
+    try { storage && storage.removeItem(key); } catch { /* non-fatal */ }
+    emit();
+  }
+
   return {
-    list, sync, applyEvent, prefetch, prefetchNewest, revalidate, needsFetch,
+    clear, list, sync, applyEvent, prefetch, prefetchNewest, revalidate, needsFetch,
     get: (id) => entries[id] || null,
     subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
     stats,

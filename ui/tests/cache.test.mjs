@@ -1,9 +1,9 @@
 // node --test ui/tests
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPresentationCache, CACHE_KEY, versionOf } from '../src/cache.js';
+import { createPresentationCache, CACHE_KEY, cacheKeyFor, versionOf } from '../src/cache.js';
 
-const mem = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), _m: m }; };
+const mem = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k), _m: m }; };
 const ok = (headers = {}) => ({ ok: true, status: 200, headers: new Map(Object.entries(headers)), arrayBuffer: async () => new ArrayBuffer(0) });
 const nm = () => ({ ok: false, status: 304, headers: new Map(), arrayBuffer: async () => new ArrayBuffer(0) });
 const hdr = (r) => { const h = r.headers; return { get: (k) => h.get(k.toLowerCase()) ?? null }; };
@@ -152,4 +152,36 @@ test('hover revalidation: 404 drops the entry', async () => {
 test('versionOf falls back to updated_at for servers without checksum', () => {
   assert.equal(versionOf({ checksum: 'x', updated_at: 5 }), 'x');
   assert.equal(versionOf({ updated_at: 5 }), '5');
+});
+
+test('cache is scoped per workspace: another scope never sees the stored list', () => {
+  const { storage, fetchFn, htmlUrl, idle } = make();
+  const a = createPresentationCache({ storage, scope: 'https://ws-a/api', fetchFn, htmlUrl, idle });
+  a.sync([P('a', 'c1', 1)]);
+  assert.ok(storage.getItem(cacheKeyFor('https://ws-a/api')));
+  const b = createPresentationCache({ storage, scope: 'https://ws-b/api', fetchFn, htmlUrl, idle });
+  assert.deepEqual(b.list(), []);
+  const a2 = createPresentationCache({ storage, scope: 'https://ws-a/api', fetchFn, htmlUrl, idle });
+  assert.deepEqual(a2.list().map((p) => p.id), ['a']);
+});
+
+test('clear() drops memory and storage (identity change)', () => {
+  const { storage, fetchFn, htmlUrl, idle } = make();
+  const c = createPresentationCache({ storage, scope: 's', fetchFn, htmlUrl, idle });
+  c.sync([P('a', 'c1', 1)]);
+  c.clear();
+  assert.deepEqual(c.list(), []);
+  assert.equal(storage.getItem(cacheKeyFor('s')), null);
+});
+
+test('edit refresh: a WS update with a new checksum triggers an urgent prefetch of the new version', async () => {
+  const { cache, calls } = make();
+  cache.sync([P('a', 'c1', 1)]);
+  await tick();
+  calls.length = 0;
+  const r = cache.applyEvent({ type: 'presentation_update', action: 'update', presentation: P('a', 'c2', 1) });
+  assert.equal(r.changed, true);
+  cache.prefetch('a', { urgent: true });
+  await tick();
+  assert.ok(calls.some((c) => c.url.includes('v=c2')));
 });
