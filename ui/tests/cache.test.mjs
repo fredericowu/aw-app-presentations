@@ -185,3 +185,37 @@ test('edit refresh: a WS update with a new checksum triggers an urgent prefetch 
   await tick();
   assert.ok(calls.some((c) => c.url.includes('v=c2')));
 });
+
+test('clear() while a revalidate is in flight: a late 200 / 404 must not repopulate or persist', async () => {
+  for (const status of [200, 404]) {
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    const { storage, htmlUrl, idle } = make();
+    const fetchFn = async () => {
+      await gate;
+      return status === 404
+        ? resp({ ok: false, status: 404, headers: new Map() })
+        : resp(ok({ etag: '"c2"' }));
+    };
+    const c = createPresentationCache({ storage, scope: 's', fetchFn, htmlUrl, idle });
+    c.sync([P('a', 'c1', 1)]);
+    const pending = c.revalidate('a');
+    c.clear();
+    release();
+    const r = await pending;
+    assert.equal(r.status, 'stale');
+    assert.deepEqual(c.list(), []);
+    assert.equal(storage.getItem(cacheKeyFor('s')), null);
+  }
+});
+
+test('scoped cache removes the legacy unscoped key once at construction', () => {
+  const { storage, fetchFn, htmlUrl, idle } = make();
+  storage.setItem(CACHE_KEY, JSON.stringify({ old: { id: 'old', checksum: 'x' } }));
+  createPresentationCache({ storage, scope: 'https://ws-a/api', fetchFn, htmlUrl, idle });
+  assert.equal(storage.getItem(CACHE_KEY), null);
+  // unscoped construction (no scope) must keep using the bare key
+  storage.setItem(CACHE_KEY, '{}');
+  createPresentationCache({ storage, fetchFn, htmlUrl, idle });
+  assert.equal(storage.getItem(CACHE_KEY), '{}');
+});

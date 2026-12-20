@@ -38,6 +38,12 @@ export function createPresentationCache({
   concurrency = PREFETCH_CONCURRENCY,
 } = {}) {
   const key = cacheKeyFor(scope);
+  // Bumped by clear(): an await that straddles an identity change must not
+  // write the previous identity's data back (see revalidate()).
+  let generation = 0;
+  // Pre-scoping builds stored the list under the bare key, unscoped, so it
+  // could hold another tenant's titles. Nothing reads it any more: remove it.
+  if (scope) { try { storage && storage.removeItem(CACHE_KEY); } catch { /* non-fatal */ } }
   const stats = { prefetched: 0, revalidated: 0, notModified: 0 };
   let entries = {};
   try {
@@ -163,12 +169,14 @@ export function createPresentationCache({
     const e = entries[id];
     if (!e) return { status: 'unknown' };
     stats.revalidated += 1;
+    const gen = generation;
     try {
       const r = await fetchFn(htmlUrl(id), {
         credentials: 'include',
         cache: 'no-store',
         headers: { 'If-None-Match': `"${e.checksum}"` },
       });
+      if (gen !== generation) return { status: 'stale' };  // clear() ran while in flight
       if (r.status === 304) { stats.notModified += 1; return { status: 'fresh', checksum: e.checksum }; }
       if (r.status === 404) { delete entries[id]; persist(); emit(); return { status: 'gone' }; }
       if (!r.ok) return { status: 'error' };
@@ -186,6 +194,7 @@ export function createPresentationCache({
 
   // Identity change (logout / 401): drop everything, in memory and on disk.
   function clear() {
+    generation += 1;
     entries = {};
     queue.length = 0;
     queued.clear();
