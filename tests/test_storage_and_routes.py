@@ -7,6 +7,7 @@ Run: .venv/aw/bin/python -m pytest tests/test_storage_and_routes.py
 """
 from __future__ import annotations
 
+import hashlib
 import fcntl
 import os
 import sqlite3
@@ -746,3 +747,105 @@ def test_render_launches_its_own_browser_and_closes_it(monkeypatch, tmp_path):
     assert state["launched"] is True
     assert state["closed"] is True, "a browser we launched must be closed"
     assert state["written"] == out
+
+
+def test_html_etag_304_and_cache_headers(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    r = client.get(f"/presentations/{pid}/html")
+    assert r.status_code == 200
+    etag = r.headers["etag"]
+    assert "max-age" in r.headers["cache-control"]
+    assert "stale-while-revalidate" in r.headers["cache-control"]
+
+    r2 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": etag})
+    assert r2.status_code == 304
+    assert r2.content == b""
+    assert r2.headers["etag"] == etag
+
+    # An edit changes the validator: the old ETag must no longer 304.
+    client.put(f"/presentations/{pid}", json={"html": "<p>two</p>"})
+    r3 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": etag})
+    assert r3.status_code == 200
+    assert r3.headers["etag"] != etag
+
+
+# --- checksum cache layer -------------------------------------------------
+
+def test_checksum_in_list_and_changes_only_when_html_changes(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    first = client.get("/presentations").json()[0]["checksum"]
+    assert first and first == hashlib.md5(b"<p>one</p>").hexdigest()
+
+    # Title/tag edits do not touch the content version.
+    client.put(f"/presentations/{pid}", json={"title": "Renamed", "tags": ["x"]})
+    assert client.get("/presentations").json()[0]["checksum"] == first
+
+    # An html edit does.
+    client.put(f"/presentations/{pid}", json={"html": "<p>two</p>"})
+    second = client.get("/presentations").json()[0]["checksum"]
+    assert second != first
+    assert second == hashlib.md5(b"<p>two</p>").hexdigest()
+
+
+def test_checksum_is_cached_not_recomputed_on_read(client, store, monkeypatch):
+    client.post("/presentations", json={"title": "T", "html": "<p>one</p>"})
+    calls = []
+    real = storage_mod.content_checksum
+    monkeypatch.setattr(storage_mod, "content_checksum", lambda h: calls.append(h) or real(h))
+    client.get("/presentations")
+    client.get("/presentations")
+    assert calls == []  # served from the stored column
+
+
+def test_legacy_row_without_checksum_is_backfilled_once(client, store):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>old</p>"}).json()["id"]
+    store._ctx.db.execute(storage_mod._TABLE, "UPDATE {table} SET checksum=NULL", {})
+    assert client.get("/presentations").json()[0]["checksum"] == hashlib.md5(b"<p>old</p>").hexdigest()
+    rows = store._ctx.db.execute(storage_mod._TABLE, "SELECT checksum FROM {table} WHERE id=:id", {"id": pid})
+    assert rows[0]._mapping["checksum"] == hashlib.md5(b"<p>old</p>").hexdigest()
+
+
+def test_etag_is_the_checksum_and_304s(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    checksum = client.get("/presentations").json()[0]["checksum"]
+    r = client.get(f"/presentations/{pid}/html")
+    assert r.headers["etag"] == f'"{checksum}"'
+    assert client.get(f"/presentations/{pid}/html",
+                      headers={"If-None-Match": f'"{checksum}"'}).status_code == 304
+    # Edit -> old validator no longer matches, new ETag == new checksum.
+    client.put(f"/presentations/{pid}", json={"html": "<p>two</p>"})
+    r2 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": f'"{checksum}"'})
+    assert r2.status_code == 200
+    assert r2.headers["etag"] == f'"{client.get("/presentations").json()[0]["checksum"]}"'
+
+
+def test_versioned_url_is_immutable_only_for_current_checksum(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    checksum = client.get("/presentations").json()[0]["checksum"]
+    cur = client.get(f"/presentations/{pid}/html?v={checksum}")
+    assert "immutable" in cur.headers["cache-control"]
+    stale = client.get(f"/presentations/{pid}/html?v=deadbeef")
+    assert "immutable" not in stale.headers["cache-control"]
+
+
+def test_ws_init_carries_checksum_map_and_events_carry_checksum(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    checksum = client.get("/presentations").json()[0]["checksum"]
+    with client.websocket_connect("/ws") as ws:
+        init = ws.receive_json()
+        assert init["checksums"] == {pid: checksum}
+        assert init["presentations"][0]["checksum"] == checksum
+
+
+def test_ws_events_create_update_delete_carry_checksum(store):
+    """Events are what the UI cache consumes: create/update carry the new
+    checksum, delete carries the id. Captured at the broadcast seam."""
+    sent = []
+    store._broadcast = sent.append
+    p = store.create("T", "<p>a</p>")
+    store.update(p.id, html="<p>b</p>")
+    store.delete(p.id)
+    assert [m["action"] for m in sent] == ["create", "update", "delete"]
+    assert sent[0]["presentation"]["checksum"] == hashlib.md5(b"<p>a</p>").hexdigest()
+    assert sent[1]["presentation"]["checksum"] == hashlib.md5(b"<p>b</p>").hexdigest()
+    assert sent[2]["id"] == p.id
