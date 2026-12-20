@@ -45,6 +45,7 @@
 //    below, so there is one fetch/search/grid implementation, not two.
 
 import { toPng } from 'html-to-image';
+import { createPresentationCache, versionOf } from './cache.js';
 
 export function register(host) {
   const { useState, useRef, useCallback, useEffect } = host.React;
@@ -78,29 +79,30 @@ export function register(host) {
   // that's the gallery WINDOW's call, since it isn't always mounted and so
   // can't piggyback on the nav's standing WS subscription.
   // ------------------------------------------------------------------
-  // Stale-while-revalidate for the window's own list: the last list seen is
-  // kept in memory and sessionStorage, painted immediately on the next open,
-  // then replaced by the REST response when it lands.
-  const LIST_CACHE_KEY = 'aw-presentations-list-v1';
-  let memoryList = null;
-  function readCachedList() {
-    if (memoryList) return memoryList;
-    try {
-      const raw = window.sessionStorage.getItem(LIST_CACHE_KEY);
-      const parsed = raw ? JSON.parse(raw) : null;
-      if (Array.isArray(parsed)) { memoryList = parsed; return parsed; }
-    } catch {}
-    return null;
-  }
-  function writeCachedList(data) {
-    memoryList = data;
-    try { window.sessionStorage.setItem(LIST_CACHE_KEY, JSON.stringify(data)); } catch {}
+  // Shared checksum cache (ui/src/cache.js): the localStorage map of
+  // {id: {checksum, cached, ...list metadata}}, the low-priority HTML
+  // prefetcher and the hover revalidation. One instance for the nav slot AND
+  // the gallery window, so both see the same checksums and the same
+  // already-prefetched state. Its stored list also doubles as the
+  // stale-while-revalidate paint for the window's own list on the next open.
+  const htmlUrlFor = (id, version) =>
+    host.app.absoluteApiUrl(`/presentations/${id}/html`) + (version ? `?v=${encodeURIComponent(version)}` : '');
+  const presentationCache = createPresentationCache({
+    storage: (() => { try { return window.localStorage; } catch { return null; } })(),
+    fetchFn: (url, opts) => fetch(url, opts),
+    htmlUrl: htmlUrlFor,
+  });
+  // Ingest a full list (REST list, or WS init/reconnect re-sync) and warm the
+  // newest few presentations' HTML in idle time.
+  function ingestList(items) {
+    presentationCache.sync(items);
+    presentationCache.prefetchNewest();
   }
 
   function usePresentationGallery(list) {
     const fetchOwn = list === undefined;
-    const [ownList, setOwnList] = useState(() => (fetchOwn ? readCachedList() || [] : []));
-    const [loading, setLoading] = useState(() => fetchOwn && !readCachedList());
+    const [ownList, setOwnList] = useState(() => (fetchOwn ? presentationCache.list() : []));
+    const [loading, setLoading] = useState(() => fetchOwn && presentationCache.list().length === 0);
     const [term, setTerm] = useState('');
     const [results, setResults] = useState(null);
     const [searchLoading, setSearchLoading] = useState(false);
@@ -114,10 +116,9 @@ export function register(host) {
         try {
           const r = await host.sdk.api.fetch(host.app.apiUrl('/presentations'));
           const data = await r.json();
-          if (Array.isArray(data)) { writeCachedList(data); setOwnList(data); }
-          else if (!readCachedList()) setOwnList([]);
+          if (Array.isArray(data)) { ingestList(data); setOwnList(data); }
         } catch {
-          if (!readCachedList()) setOwnList([]);
+          // keep whatever the cache painted
         } finally {
           setLoading(false);
         }
@@ -234,10 +235,21 @@ export function register(host) {
         initType: 'presentation_init',
         onFrame: (msg) => {
           if (msg.type === 'presentation_init') {
-            setPresentations(msg.presentations || []);
+            // Runs on every (re)connect: the full id+checksum list is diffed
+            // against the localStorage map, which is the reconnect re-sync.
+            const items = msg.presentations || [];
+            setPresentations(items);
+            ingestList(items);
             return;
           }
           if (msg.type !== 'presentation_update') return;
+          const applied = presentationCache.applyEvent(msg);
+          if (applied && applied.changed && msg.action === 'create') {
+            // New presentation: pre-cache its HTML right away, not in idle time.
+            presentationCache.prefetch(msg.presentation.id, { urgent: true });
+          } else if (applied && applied.changed && msg.action === 'update' && presentationCache.get(msg.presentation.id)) {
+            presentationCache.prefetch(msg.presentation.id);
+          }
           // Broadcast for cross-app consumers (aw-app-whiteboard's /
           // aw-app-tasks's own GeneratedAssets refresh) AND for this
           // app's own open window bodies to self-refresh/self-close.
@@ -335,6 +347,20 @@ export function register(host) {
     // a full document render) once the card nears the viewport. Without
     // this, opening the gallery fetched every presentation at once.
     const [inView, setInView] = useState(typeof IntersectionObserver === 'undefined');
+    // A hover revalidation can discover a newer checksum than the list
+    // payload carried; it overrides the prop until the list catches up.
+    const [liveVersion, setLiveVersion] = useState(null);
+    const version = liveVersion || versionOf(presentation);
+    useEffect(() => { setLiveVersion(null); }, [presentation.checksum]);
+    const hoverAt = useRef(0);
+    const handleHover = useCallback(() => {
+      const now = Date.now();
+      if (now - hoverAt.current < 15000) return;  // don't spam on mouse jitter
+      hoverAt.current = now;
+      presentationCache.revalidate(presentation.id).then((r) => {
+        if (r && r.status === 'changed') setLiveVersion(r.checksum);
+      });
+    }, [presentation.id]);
     const REAL_W = REFERENCE_WIDTH;
     const REAL_H = REFERENCE_HEIGHT;
     const ASPECT = REAL_H / REAL_W;
@@ -369,6 +395,7 @@ export function register(host) {
     return (
       <div
         onClick={onClick}
+        onMouseEnter={handleHover}
         className="group relative rounded-md border border-[var(--color-border)] bg-[var(--color-bg-primary)] overflow-hidden cursor-pointer hover:border-[var(--color-accent)] transition-colors"
         title={presentation.title}
       >
@@ -379,7 +406,7 @@ export function register(host) {
         >
           {inView && <iframe
             loading="lazy"
-            src={host.app.absoluteApiUrl(`/presentations/${presentation.id}/html`) + (presentation.updated_at ? `?v=${presentation.updated_at}` : '')}
+            src={htmlUrlFor(presentation.id, version)}
             sandbox="allow-scripts"
             tabIndex={-1}
             aria-hidden

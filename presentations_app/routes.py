@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import base64
 import fcntl
-import hashlib
 import json
 import logging
 import os
@@ -136,7 +135,8 @@ def build_app(store: PresentationStore, export_dir: str) -> FastAPI:
 
     @api.get("/presentations/{presentation_id}/html")
     async def get_presentation_html(presentation_id: str, request: Request,
-                                     token: str | None = Query(default=None)):
+                                     token: str | None = Query(default=None),
+                                     v: str | None = Query(default=None)):
         if token is not None:
             pid_from_token = store.validate_share_token(token)
             if pid_from_token is None:
@@ -147,22 +147,24 @@ def build_app(store: PresentationStore, export_dir: str) -> FastAPI:
         p = store.get(presentation_id)
         if p is None:
             raise HTTPException(status_code=404, detail="Presentation not found")
-        body = normalize_presentation_html(p.html)
-        # Strong validator over the exact bytes served, so a 304 is only ever
-        # answered for identical content. Gallery thumbnails also append
-        # ``?v=<updated_at>``, which makes the URL itself change on edit, so a
-        # fresh max-age never serves stale HTML; the ETag covers every other
-        # caller (full-size viewer, share links) via cheap revalidation.
-        etag = '"' + hashlib.sha256(body.encode("utf-8")).hexdigest()[:32] + '"'
+        # The ETag IS the presentation's content checksum (md5 of the stored
+        # html, cached in the row and only recomputed when html changes), so
+        # the UI's localStorage map, the list payload, the ``?v=`` on
+        # thumbnail URLs and this validator all speak the same value.
+        etag = f'"{p.checksum}"'
         headers = {
             "ETag": etag,
             # private: the response is auth-gated (or token-gated) per user.
-            "Cache-Control": "private, max-age=300, stale-while-revalidate=3600",
+            # When the caller pinned the URL to the current checksum
+            # (``?v=<checksum>``) the bytes can never change under that URL,
+            # so it is cached hard; any other caller revalidates cheaply.
+            "Cache-Control": ("private, max-age=86400, immutable" if v == p.checksum
+                              else "private, max-age=300, stale-while-revalidate=3600"),
         }
         inm = request.headers.get("if-none-match", "")
         if inm.strip() == "*" or etag in {t.strip().removeprefix("W/") for t in inm.split(",")}:
             return Response(status_code=304, headers=headers)
-        return HTMLResponse(content=body, headers=headers)
+        return HTMLResponse(content=normalize_presentation_html(p.html), headers=headers)
 
     @api.post("/presentations/{presentation_id}/share")
     async def create_share(presentation_id: str, data: dict = Body(default={})):
@@ -197,9 +199,14 @@ def build_app(store: PresentationStore, export_dir: str) -> FastAPI:
         {"type": "presentation_update", "action": ...} per change.
         """
         await websocket.accept()
+        presentations = store.list_presentations()
         await websocket.send_text(json.dumps({
             "type": "presentation_init",
-            "presentations": store.list_presentations(),
+            "presentations": presentations,
+            # Full id -> checksum map: the client diffs it against its
+            # localStorage cache on every (re)connect and fetches only what
+            # differs, so a reconnect is also the re-sync.
+            "checksums": {p["id"]: p["checksum"] for p in presentations},
         }))
         store.add_listener(websocket)
         try:

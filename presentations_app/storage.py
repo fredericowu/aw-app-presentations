@@ -12,6 +12,7 @@ from the monolith: ``{"type": "presentation_update", "action": ...}``.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -65,7 +66,8 @@ _TABLE_DDL = """
     tags TEXT NOT NULL DEFAULT '[]',
     created_at DOUBLE PRECISION,
     updated_at DOUBLE PRECISION,
-    search_text TEXT
+    search_text TEXT,
+    checksum TEXT
 """
 
 _SHARE_TABLE_DDL = """
@@ -74,6 +76,17 @@ _SHARE_TABLE_DDL = """
     created_at DOUBLE PRECISION,
     expires_at DOUBLE PRECISION
 """
+
+
+def content_checksum(html: str | None) -> str:
+    """md5 of the stored HTML — the presentation's content version.
+
+    Same value serves as the list payload's ``checksum``, the ``/html`` ETag
+    and the thumbnail URL's ``?v=``, so a browser (or the UI's localStorage
+    map) can tell *exactly* when a presentation's content changed. md5 is
+    fine here: this is a cache validator, not a security boundary.
+    """
+    return hashlib.md5((html or "").encode("utf-8")).hexdigest()  # noqa: S324
 
 
 def _normalize_tags(tags) -> list[str]:
@@ -109,7 +122,8 @@ def _env_inherited_tags() -> list[str]:
 class Presentation:
     def __init__(self, presentation_id: str, title: str, html: str, visible: bool = True,
                  session_id: str | None = None, tags: list[str] | None = None,
-                 created_at: float | None = None, updated_at: float | None = None):
+                 created_at: float | None = None, updated_at: float | None = None,
+                 checksum: str | None = None):
         self.id = presentation_id
         self.title = title
         self.html = html
@@ -118,6 +132,9 @@ class Presentation:
         self.tags = _normalize_tags(tags)
         self.created_at = created_at or time.time()
         self.updated_at = updated_at or time.time()
+        # Persisted by the store and only recomputed when html changes; the
+        # fallback covers a legacy row that predates the column.
+        self.checksum = checksum or content_checksum(html)
 
     def to_dict(self, include_html: bool = True) -> dict:
         d = {
@@ -128,6 +145,7 @@ class Presentation:
             "tags": self.tags,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "checksum": self.checksum,
         }
         if include_html:
             d["html"] = self.html
@@ -161,10 +179,11 @@ class PresentationStore:
         # pattern as aw-app-remote-screen's POST_INIT_COLUMNS swallow
         # (remote_screen_app/__main__.py). Catches broadly: sqlite raises
         # OperationalError, real Postgres raises sqlalchemy's ProgrammingError.
-        try:
-            ctx.db.execute(_TABLE, "ALTER TABLE {table} ADD COLUMN search_text TEXT", {})
-        except Exception:
-            pass
+        for column in ("search_text", "checksum"):
+            try:
+                ctx.db.execute(_TABLE, f"ALTER TABLE {{table}} ADD COLUMN {column} TEXT", {})
+            except Exception:
+                pass
 
     def set_loop(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
@@ -211,13 +230,15 @@ class PresentationStore:
         search_text = extract_search_text(p.title, p.html)
         self._ctx.db.execute(
             _TABLE,
-            "INSERT INTO {table} (id, title, html, visible, session_id, tags, created_at, updated_at, search_text) "
-            "VALUES (:id, :title, :html, :visible, :session_id, :tags, :created_at, :updated_at, :search_text) "
+            "INSERT INTO {table} (id, title, html, visible, session_id, tags, created_at, updated_at, search_text, checksum) "
+            "VALUES (:id, :title, :html, :visible, :session_id, :tags, :created_at, :updated_at, :search_text, :checksum) "
             "ON CONFLICT (id) DO UPDATE SET title=:title, html=:html, visible=:visible, "
-            "session_id=:session_id, tags=:tags, updated_at=:updated_at, search_text=:search_text",
+            "session_id=:session_id, tags=:tags, updated_at=:updated_at, search_text=:search_text, "
+            "checksum=:checksum",
             {"id": p.id, "title": p.title, "html": p.html, "visible": p.visible,
              "session_id": p.session_id, "tags": json.dumps(p.tags),
-             "created_at": p.created_at, "updated_at": p.updated_at, "search_text": search_text},
+             "created_at": p.created_at, "updated_at": p.updated_at, "search_text": search_text,
+             "checksum": p.checksum},
         )
         logger.info("presentation created: %s (%s)", p.id, p.title)
         self._broadcast({"type": "presentation_update", "action": "create",
@@ -232,8 +253,9 @@ class PresentationStore:
             return None
         if title is not None:
             p.title = title
-        if html is not None:
+        if html is not None and html != p.html:
             p.html = html
+            p.checksum = content_checksum(html)
         if tags is not None:
             p.tags = _normalize_tags(tags)
         p.updated_at = time.time()
@@ -241,9 +263,9 @@ class PresentationStore:
         self._ctx.db.execute(
             _TABLE,
             "UPDATE {table} SET title=:title, html=:html, tags=:tags, updated_at=:updated_at, "
-            "search_text=:search_text WHERE id=:id",
+            "search_text=:search_text, checksum=:checksum WHERE id=:id",
             {"id": p.id, "title": p.title, "html": p.html, "tags": json.dumps(p.tags),
-             "updated_at": p.updated_at, "search_text": search_text},
+             "updated_at": p.updated_at, "search_text": search_text, "checksum": p.checksum},
         )
         logger.info("presentation updated: %s (%s)", p.id, p.title)
         self._broadcast({"type": "presentation_update", "action": "update",
@@ -299,12 +321,21 @@ class PresentationStore:
             out.append(p.to_dict(include_html=False))
         return out
 
-    @staticmethod
-    def _row_to_presentation(row) -> Presentation:
+    def _row_to_presentation(self, row) -> Presentation:
         m = row._mapping
-        return Presentation(m["id"], m["title"], m["html"], visible=m["visible"],
-                             session_id=m["session_id"], tags=json.loads(m["tags"] or "[]"),
-                             created_at=m["created_at"], updated_at=m["updated_at"])
+        stored = m.get("checksum")
+        p = Presentation(m["id"], m["title"], m["html"], visible=m["visible"],
+                         session_id=m["session_id"], tags=json.loads(m["tags"] or "[]"),
+                         created_at=m["created_at"], updated_at=m["updated_at"],
+                         checksum=stored)
+        if not stored:
+            # Legacy row predating the column: persist the hash once so it is
+            # never recomputed. IS NULL-guarded like the search_text backfill,
+            # so racing workers just update zero rows.
+            self._ctx.db.execute(
+                _TABLE, "UPDATE {table} SET checksum=:c WHERE id=:id AND (checksum IS NULL OR checksum='')",
+                {"id": p.id, "c": p.checksum})
+        return p
 
     # ------------------------------------------------------------------
     # Share tokens
