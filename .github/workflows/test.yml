@@ -46,7 +46,7 @@ jobs:
             --cov-report=html --cov-report=xml tests/ -q
 
       - name: UI cache unit tests
-        run: node --test ui/tests
+        run: node --test "ui/tests/*.test.mjs"
 
       - name: Upload coverage report artifact
         if: always()
