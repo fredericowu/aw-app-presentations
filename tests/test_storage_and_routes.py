@@ -746,3 +746,23 @@ def test_render_launches_its_own_browser_and_closes_it(monkeypatch, tmp_path):
     assert state["launched"] is True
     assert state["closed"] is True, "a browser we launched must be closed"
     assert state["written"] == out
+
+
+def test_html_etag_304_and_cache_headers(client):
+    pid = client.post("/presentations", json={"title": "T", "html": "<p>one</p>"}).json()["id"]
+    r = client.get(f"/presentations/{pid}/html")
+    assert r.status_code == 200
+    etag = r.headers["etag"]
+    assert "max-age" in r.headers["cache-control"]
+    assert "stale-while-revalidate" in r.headers["cache-control"]
+
+    r2 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": etag})
+    assert r2.status_code == 304
+    assert r2.content == b""
+    assert r2.headers["etag"] == etag
+
+    # An edit changes the validator: the old ETag must no longer 304.
+    client.put(f"/presentations/{pid}", json={"html": "<p>two</p>"})
+    r3 = client.get(f"/presentations/{pid}/html", headers={"If-None-Match": etag})
+    assert r3.status_code == 200
+    assert r3.headers["etag"] != etag

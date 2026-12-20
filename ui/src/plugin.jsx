@@ -78,10 +78,29 @@ export function register(host) {
   // that's the gallery WINDOW's call, since it isn't always mounted and so
   // can't piggyback on the nav's standing WS subscription.
   // ------------------------------------------------------------------
+  // Stale-while-revalidate for the window's own list: the last list seen is
+  // kept in memory and sessionStorage, painted immediately on the next open,
+  // then replaced by the REST response when it lands.
+  const LIST_CACHE_KEY = 'aw-presentations-list-v1';
+  let memoryList = null;
+  function readCachedList() {
+    if (memoryList) return memoryList;
+    try {
+      const raw = window.sessionStorage.getItem(LIST_CACHE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(parsed)) { memoryList = parsed; return parsed; }
+    } catch {}
+    return null;
+  }
+  function writeCachedList(data) {
+    memoryList = data;
+    try { window.sessionStorage.setItem(LIST_CACHE_KEY, JSON.stringify(data)); } catch {}
+  }
+
   function usePresentationGallery(list) {
     const fetchOwn = list === undefined;
-    const [ownList, setOwnList] = useState([]);
-    const [loading, setLoading] = useState(fetchOwn);
+    const [ownList, setOwnList] = useState(() => (fetchOwn ? readCachedList() || [] : []));
+    const [loading, setLoading] = useState(() => fetchOwn && !readCachedList());
     const [term, setTerm] = useState('');
     const [results, setResults] = useState(null);
     const [searchLoading, setSearchLoading] = useState(false);
@@ -95,9 +114,10 @@ export function register(host) {
         try {
           const r = await host.sdk.api.fetch(host.app.apiUrl('/presentations'));
           const data = await r.json();
-          setOwnList(Array.isArray(data) ? data : []);
+          if (Array.isArray(data)) { writeCachedList(data); setOwnList(data); }
+          else if (!readCachedList()) setOwnList([]);
         } catch {
-          setOwnList([]);
+          if (!readCachedList()) setOwnList([]);
         } finally {
           setLoading(false);
         }
@@ -311,6 +331,10 @@ export function register(host) {
   function PresentationThumbnail({ presentation, onClick, onDelete }) {
     const wrapperRef = useRef(null);
     const [scale, setScale] = useState(0.16);
+    // Lazy: only mount the iframe (one uncached-by-default /html request +
+    // a full document render) once the card nears the viewport. Without
+    // this, opening the gallery fetched every presentation at once.
+    const [inView, setInView] = useState(typeof IntersectionObserver === 'undefined');
     const REAL_W = REFERENCE_WIDTH;
     const REAL_H = REFERENCE_HEIGHT;
     const ASPECT = REAL_H / REAL_W;
@@ -328,6 +352,16 @@ export function register(host) {
       return () => ro.disconnect();
     }, []);
 
+    useEffect(() => {
+      const el = wrapperRef.current;
+      if (inView || !el) return;
+      const io = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) { setInView(true); io.disconnect(); }
+      }, { rootMargin: '200px' });
+      io.observe(el);
+      return () => io.disconnect();
+    }, [inView]);
+
     const created = presentation.created_at
       ? new Date(presentation.created_at * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
       : '';
@@ -343,8 +377,9 @@ export function register(host) {
           className="relative bg-[var(--color-bg-primary)]"
           style={{ width: '100%', paddingTop: `${ASPECT * 100}%`, overflow: 'hidden' }}
         >
-          <iframe
-            src={host.app.absoluteApiUrl(`/presentations/${presentation.id}/html`)}
+          {inView && <iframe
+            loading="lazy"
+            src={host.app.absoluteApiUrl(`/presentations/${presentation.id}/html`) + (presentation.updated_at ? `?v=${presentation.updated_at}` : '')}
             sandbox="allow-scripts"
             tabIndex={-1}
             aria-hidden
@@ -355,7 +390,7 @@ export function register(host) {
               transform: `scale(${scale})`,
               transformOrigin: 'top left',
             }}
-          />
+          />}
         </div>
         <div className="px-2 py-1.5 border-t border-[var(--color-border)]">
           <div className="text-[11px] font-medium text-[var(--color-text-primary)] truncate">

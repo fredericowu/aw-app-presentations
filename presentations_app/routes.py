@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import time
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 
 from .normalize import normalize_presentation_html
 from .storage import PresentationStore
@@ -146,7 +147,22 @@ def build_app(store: PresentationStore, export_dir: str) -> FastAPI:
         p = store.get(presentation_id)
         if p is None:
             raise HTTPException(status_code=404, detail="Presentation not found")
-        return HTMLResponse(content=normalize_presentation_html(p.html))
+        body = normalize_presentation_html(p.html)
+        # Strong validator over the exact bytes served, so a 304 is only ever
+        # answered for identical content. Gallery thumbnails also append
+        # ``?v=<updated_at>``, which makes the URL itself change on edit, so a
+        # fresh max-age never serves stale HTML; the ETag covers every other
+        # caller (full-size viewer, share links) via cheap revalidation.
+        etag = '"' + hashlib.sha256(body.encode("utf-8")).hexdigest()[:32] + '"'
+        headers = {
+            "ETag": etag,
+            # private: the response is auth-gated (or token-gated) per user.
+            "Cache-Control": "private, max-age=300, stale-while-revalidate=3600",
+        }
+        inm = request.headers.get("if-none-match", "")
+        if inm.strip() == "*" or etag in {t.strip().removeprefix("W/") for t in inm.split(",")}:
+            return Response(status_code=304, headers=headers)
+        return HTMLResponse(content=body, headers=headers)
 
     @api.post("/presentations/{presentation_id}/share")
     async def create_share(presentation_id: str, data: dict = Body(default={})):
