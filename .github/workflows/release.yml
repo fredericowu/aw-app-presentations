@@ -25,7 +25,7 @@ jobs:
     # own version-bump commit re-triggers this push event and never touches
     # ui/, so there is nothing to check.
     if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, aw-baremetal]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v5

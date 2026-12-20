@@ -12,15 +12,13 @@ on:
   pull_request:
   workflow_dispatch: {}
 
-# ubuntu-latest, NOT [self-hosted, aw-baremetal]: this repo is PUBLIC and
-# `pull_request` has no fork restriction here — a fork-authored PR's own
-# tests/ would otherwise execute directly on the self-hosted baremetal
-# pool. GitHub-hosted minutes are free on a public repo, so there is no
-# cost reason to prefer self-hosted (same reasoning as this fleet's
-# aw-app-diff-tool test.yml).
+# Runs on [self-hosted, aw-baremetal] (owner policy) for push/dispatch and
+# same-repo PRs. This repo is PUBLIC and `pull_request` has no fork
+# restriction, so a fork-authored PR would execute its own tests/ directly
+# on the bare-metal runner; those fall back to GitHub-hosted ubuntu-latest.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && '["self-hosted","aw-baremetal"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
