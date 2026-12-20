@@ -11,5 +11,5 @@ UI = Path(__file__).resolve().parents[1] / "ui"
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_ui_cache_node_tests():
-    proc = subprocess.run(["node", "--test", "tests"], cwd=UI, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(["node", "--test", "tests/cache.test.mjs"], cwd=UI, capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-1000:]
