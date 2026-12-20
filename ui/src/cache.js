@@ -180,7 +180,7 @@ export function createPresentationCache({
       if (r.status === 304) { stats.notModified += 1; return { status: 'fresh', checksum: e.checksum }; }
       if (r.status === 404) { delete entries[id]; persist(); emit(); return { status: 'gone' }; }
       if (!r.ok) return { status: 'error' };
-      const etag = (r.headers.get('etag') || '').replace(/^W\//, '').replace(/"/g, '');
+      const etag = (r.headers.get('etag') || '').replace(/^W\//, '').replace(/"/g, '').replace(/-gzip$/, '');  // edge gzip suffixes the ETag
       if (!etag || etag === e.checksum) return { status: 'fresh', checksum: e.checksum };
       entries[id] = { ...e, checksum: etag, cached: null };
       persist();
