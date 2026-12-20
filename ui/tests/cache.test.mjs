@@ -219,3 +219,12 @@ test('scoped cache removes the legacy unscoped key once at construction', () => 
   createPresentationCache({ storage, fetchFn, htmlUrl, idle });
   assert.equal(storage.getItem(CACHE_KEY), '{}');
 });
+
+test('revalidate strips the edge "-gzip" ETag suffix so the adopted checksum matches the list payload', async () => {
+  const { cache } = make({ fetchImpl: async () => resp(ok({ etag: '"c2-gzip"' })) });
+  cache.sync([P('a', 'c1', 1)]);
+  const r = await cache.revalidate('a');
+  assert.equal(r.status, 'changed');
+  assert.equal(r.checksum, 'c2');
+  assert.equal(cache.get('a').checksum, 'c2');
+});
